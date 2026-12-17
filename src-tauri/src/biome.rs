@@ -312,31 +312,38 @@ fn parse_segb_v2<R: Read + Seek>(r: &mut R) -> Result<Vec<FocusEvent>, String> {
 
     r.seek(SeekFrom::Start(HDR)).map_err(|e| e.to_string())?;
 
+    const MAX_ENTRY_LEN: i64 = 16 * 1024 * 1024;
+
     let mut events = Vec::new();
-    let mut prev_end: i32 = 0;  // cumulative offset of the previous entry's end
+    let mut prev_end: i64 = 0;  // cumulative offset of the previous entry's end
 
     for (end_offset, entry_state) in &trailer {
-        let entry_len = (end_offset - prev_end) as usize;
+        let end = *end_offset as i64;
+        // Guard against corrupt/unsorted trailer offsets before allocating.
+        if end < prev_end { break; }
+        let entry_len = end - prev_end;
+        if entry_len > MAX_ENTRY_LEN { break; }
 
         // Alignment padding after this entry (before next one starts).
-        let padding = if end_offset % 4 != 0 { (4 - end_offset % 4) as usize } else { 0 };
+        let rem = end.rem_euclid(4);
+        let padding = if rem != 0 { 4 - rem } else { 0 };
 
         if entry_len == 0 || *entry_state == 4 {
             // Empty slot — just consume padding.
             if padding > 0 {
-                r.seek(SeekFrom::Current(padding as i64)).ok();
+                r.seek(SeekFrom::Current(padding)).ok();
             }
-            prev_end = end_offset + padding as i32;
+            prev_end = end + padding;
             continue;
         }
 
-        let mut entry_data = vec![0u8; entry_len];
+        let mut entry_data = vec![0u8; entry_len as usize];
         if r.read_exact(&mut entry_data).is_err() { break; }
 
         if padding > 0 {
-            r.seek(SeekFrom::Current(padding as i64)).ok();
+            r.seek(SeekFrom::Current(padding)).ok();
         }
-        prev_end = end_offset + padding as i32;
+        prev_end = end + padding;
 
         if *entry_state == 3 { continue; }  // Deleted
         if entry_len < 8    { continue; }   // Too short for entry header

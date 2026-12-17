@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
-use rusqlite::Connection;
+use std::time::Duration;
+use rusqlite::{Connection, OpenFlags};
+use rusqlite::backup::Backup;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use crate::collect::{check_fda, FdaResult};
@@ -117,8 +119,60 @@ pub struct ExportResult {
     error: Option<String>,
 }
 
+fn same_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Write a consistent snapshot of `src` to `dest_path` using SQLite's online
+/// backup API (safe while the source connection is in WAL mode).
+fn backup_to_file(src: &Connection, dest_path: &str) -> Result<(), String> {
+    if std::path::Path::new(dest_path).exists() {
+        std::fs::remove_file(dest_path).map_err(map_err)?;
+    }
+    let mut dest = Connection::open(dest_path).map_err(map_err)?;
+    let backup = Backup::new(src, &mut dest).map_err(map_err)?;
+    backup
+        .run_to_completion(5, Duration::from_millis(50), None)
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// Restore a backup file into the live connection via SQLite's backup API.
+fn restore_from_file(dest: &Arc<Mutex<Connection>>, source_path: &str) -> Result<(), String> {
+    let src = Connection::open_with_flags(
+        source_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).map_err(map_err)?;
+
+    // Basic sanity check so arbitrary SQLite files can't replace the history.
+    let has_screentime: i64 = src
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'screentime'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_err)?;
+    if has_screentime == 0 {
+        return Err("Not a valid Screenlog backup (missing screentime table)".into());
+    }
+
+    let mut dest_conn = dest.lock().map_err(map_err)?;
+    let backup = Backup::new(&src, &mut dest_conn).map_err(map_err)?;
+    backup
+        .run_to_completion(5, Duration::from_millis(50), None)
+        .map_err(map_err)?;
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn export_db(app: AppHandle, db_path_state: State<'_, DbPathState>) -> Result<ExportResult, String> {
+pub async fn export_db(
+    app: AppHandle,
+    db_path_state: State<'_, DbPathState>,
+    state: State<'_, DbState>,
+) -> Result<ExportResult, String> {
     use tauri_plugin_dialog::DialogExt;
     let db_path = db_path_state.0.clone();
 
@@ -132,9 +186,20 @@ pub async fn export_db(app: AppHandle, db_path_state: State<'_, DbPathState>) ->
     match file {
         Some(dest) => {
             let dest_str = dest.to_string();
-            match std::fs::copy(&db_path, &dest_str) {
+            if same_file(&dest_str, &db_path) {
+                return Ok(ExportResult {
+                    ok: false,
+                    path: None,
+                    error: Some("Cannot export over the live database file".into()),
+                });
+            }
+            let result = {
+                let conn = state.0.lock().map_err(map_err)?;
+                backup_to_file(&conn, &dest_str)
+            };
+            match result {
                 Ok(_) => Ok(ExportResult { ok: true, path: Some(dest_str), error: None }),
-                Err(e) => Ok(ExportResult { ok: false, path: None, error: Some(e.to_string()) }),
+                Err(e) => Ok(ExportResult { ok: false, path: None, error: Some(e) }),
             }
         }
         None => Ok(ExportResult { ok: false, path: None, error: None }),
@@ -148,7 +213,11 @@ pub struct ImportResult {
 }
 
 #[tauri::command]
-pub async fn import_db(app: AppHandle, db_path_state: State<'_, DbPathState>) -> Result<ImportResult, String> {
+pub async fn import_db(
+    app: AppHandle,
+    db_path_state: State<'_, DbPathState>,
+    state: State<'_, DbState>,
+) -> Result<ImportResult, String> {
     use tauri_plugin_dialog::DialogExt;
     let db_path = db_path_state.0.clone();
 
@@ -163,6 +232,13 @@ pub async fn import_db(app: AppHandle, db_path_state: State<'_, DbPathState>) ->
         None => return Ok(ImportResult { ok: false, error: None }),
     };
 
+    if same_file(&source, &db_path) {
+        return Ok(ImportResult {
+            ok: false,
+            error: Some("Cannot import the live database file onto itself".into()),
+        });
+    }
+
     let confirmed = app.dialog()
         .message("This will completely replace your current history with the data from the backup file. This cannot be undone and the app will restart.")
         .title("Restore backup?")
@@ -172,13 +248,13 @@ pub async fn import_db(app: AppHandle, db_path_state: State<'_, DbPathState>) ->
         return Ok(ImportResult { ok: false, error: None });
     }
 
-    match std::fs::copy(&source, &db_path) {
+    match restore_from_file(&state.0, &source) {
         Ok(_) => {
             app.restart();
             #[allow(unreachable_code)]
             Ok(ImportResult { ok: true, error: None })
         }
-        Err(e) => Ok(ImportResult { ok: false, error: Some(e.to_string()) }),
+        Err(e) => Ok(ImportResult { ok: false, error: Some(e) }),
     }
 }
 
@@ -207,32 +283,32 @@ pub fn get_app_hourly(app_id: String, from: i64, to: i64, state: State<'_, DbSta
 // ── Category queries ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn get_category_screentime(from: i64, to: i64, device_id: Option<String>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryScreentimeResult, String> {
+pub fn get_category_screentime(from: i64, to: i64, device_ids: Option<Vec<String>>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryScreentimeResult, String> {
     validate_ts(from, to)?;
     let conn = state.0.lock().map_err(map_err)?;
-    db::get_category_screentime(&conn, from, to, device_id.as_deref(), dedup).map_err(map_err)
+    db::get_category_screentime(&conn, from, to, device_ids.as_deref(), dedup).map_err(map_err)
 }
 
 #[tauri::command]
-pub fn get_category_daily(from: i64, to: i64, device_id: Option<String>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryDailyResult, String> {
+pub fn get_category_daily(from: i64, to: i64, device_ids: Option<Vec<String>>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryDailyResult, String> {
     validate_ts(from, to)?;
     let conn = state.0.lock().map_err(map_err)?;
-    db::get_category_daily(&conn, from, to, device_id.as_deref(), dedup).map_err(map_err)
+    db::get_category_daily(&conn, from, to, device_ids.as_deref(), dedup).map_err(map_err)
 }
 
 #[tauri::command]
-pub fn get_category_hourly(from: i64, to: i64, device_id: Option<String>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryHourlyResult, String> {
+pub fn get_category_hourly(from: i64, to: i64, device_ids: Option<Vec<String>>, dedup: bool, state: State<'_, DbState>) -> Result<db::CategoryHourlyResult, String> {
     validate_ts(from, to)?;
     let conn = state.0.lock().map_err(map_err)?;
-    db::get_category_hourly(&conn, from, to, device_id.as_deref(), dedup).map_err(map_err)
+    db::get_category_hourly(&conn, from, to, device_ids.as_deref(), dedup).map_err(map_err)
 }
 
 #[tauri::command]
-pub fn get_apps_in_category(category: String, from: i64, to: i64, state: State<'_, DbState>) -> Result<db::AppsInCategoryResult, String> {
+pub fn get_apps_in_category(category: String, from: i64, to: i64, device_ids: Option<Vec<String>>, dedup: bool, state: State<'_, DbState>) -> Result<db::AppsInCategoryResult, String> {
     validate_ts(from, to)?;
     if category.is_empty() || category.len() > 64 { return Err("Invalid category".into()); }
     let conn = state.0.lock().map_err(map_err)?;
-    db::get_apps_in_category(&conn, &category, from, to).map_err(map_err)
+    db::get_apps_in_category(&conn, &category, from, to, device_ids.as_deref(), dedup).map_err(map_err)
 }
 
 #[tauri::command]
@@ -342,6 +418,72 @@ pub fn update_device_name(device_id: String, name: String, state: State<'_, DbSt
     }
     let conn = state.0.lock().map_err(map_err)?;
     db::update_device_name(&conn, &device_id, &name).map_err(map_err)
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    fn tmp_path(name: &str) -> String {
+        let mut p = std::env::temp_dir();
+        p.push(format!("screenlog_test_{}_{}.db", name, std::process::id()));
+        let s = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&s);
+        s
+    }
+
+    #[test]
+    fn backup_roundtrip_restores_into_live_wal_connection() {
+        let export_path = tmp_path("export");
+
+        // Source database with one row (WAL mode like the real app).
+        let src = Connection::open_in_memory().unwrap();
+        init_test_schema(&src);
+        src.execute("INSERT INTO screentime (app, usage_seconds, start_time, device_id) VALUES ('a', 5, 100, '')", []).unwrap();
+        backup_to_file(&src, &export_path).unwrap();
+
+        // Exported snapshot is a valid standalone SQLite DB with the row.
+        let snap = Connection::open(&export_path).unwrap();
+        let n: i64 = snap.query_row("SELECT COUNT(*) FROM screentime", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        drop(snap);
+
+        // Live WAL connection with different data; restore replaces it.
+        let live_path = tmp_path("live");
+        let live = Connection::open(&live_path).unwrap();
+        live.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        init_test_schema(&live);
+        live.execute("INSERT INTO screentime (app, usage_seconds, start_time, device_id) VALUES ('b', 9, 200, '')", []).unwrap();
+
+        let shared = Arc::new(Mutex::new(live));
+        restore_from_file(&shared, &export_path).unwrap();
+
+        let conn = shared.lock().unwrap();
+        let app: String = conn.query_row("SELECT app FROM screentime", [], |r| r.get(0)).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM screentime", [], |r| r.get(0)).unwrap();
+        assert_eq!((app.as_str(), n), ("a", 1));
+        drop(conn);
+
+        let _ = std::fs::remove_file(&export_path);
+        let _ = std::fs::remove_file(&live_path);
+        let _ = std::fs::remove_file(format!("{}-wal", live_path));
+        let _ = std::fs::remove_file(format!("{}-shm", live_path));
+    }
+
+    fn init_test_schema(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS screentime (
+                app TEXT NOT NULL,
+                usage_seconds REAL,
+                start_time INTEGER NOT NULL,
+                end_time INTEGER,
+                tz_offset INTEGER,
+                device_id TEXT NOT NULL DEFAULT '',
+                device_model TEXT,
+                PRIMARY KEY (app, start_time, device_id)
+            );",
+        ).unwrap();
+    }
 }
 
 // ── Window drag ───────────────────────────────────────────────────────────────

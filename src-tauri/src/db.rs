@@ -1,4 +1,5 @@
-use rusqlite::{Connection, Result as SqlResult, params};
+use rusqlite::{Connection, Result as SqlResult, params, params_from_iter};
+use rusqlite::types::Value;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -275,25 +276,10 @@ pub fn get_daily(conn: &Connection, from: i64, to: i64) -> SqlResult<DailyResult
     let mut ivs_by_day = fetch_intervals_by_day(conn, from, to)?;
 
     // Build contiguous date range
-    let mut days: BTreeMap<String, DayRow> = BTreeMap::new();
-
-    let end_ts = to.min(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-    );
-
-    // Iterate day by day from `from` to `end_ts`.
-    // The frontend always passes `from` as local midnight, so we start there directly.
-    // Flooring to UTC midnight (from % 86400) was wrong for non-UTC timezones and
-    // produced a spurious empty day at the start of every period.
-    let mut cursor = from;
-    while cursor <= end_ts {
-        let iso = unix_to_date_local(conn, cursor);
-        days.insert(iso.clone(), DayRow { date: iso, by_device: HashMap::new(), dedup_total: 0 });
-        cursor += 86400;
-    }
+    let mut days: BTreeMap<String, DayRow> = local_date_range(conn, from, to)?
+        .into_iter()
+        .map(|iso| (iso.clone(), DayRow { date: iso, by_device: HashMap::new(), dedup_total: 0 }))
+        .collect();
 
     for (day, device_id, total) in rows {
         if let Some(entry) = days.get_mut(&day) {
@@ -618,7 +604,8 @@ pub struct CategoryHourRow {
 
 #[derive(Serialize)]
 pub struct CategoryHourlyResult {
-    pub hours: Vec<CategoryHourRow>,
+    pub hours:    Vec<CategoryHourRow>,
+    pub num_days: i64,
 }
 
 #[derive(Serialize)]
@@ -639,7 +626,26 @@ pub struct AppCategoryResult {
     pub category: String,
 }
 
-// ── Shared raw-interval helper for category dedup ─────────────────────────────
+// ── Shared raw-interval helpers for category queries ──────────────────────────
+
+/// Build a dynamic `AND alias.device_id IN (...)` clause for a list of device IDs.
+/// Returns the SQL fragment and the bind values to append after the query's fixed
+/// parameters. `None` means "all devices"; an empty list matches no rows.
+fn device_filter(alias: &str, device_ids: Option<&[String]>, start_idx: usize) -> (String, Vec<Value>) {
+    match device_ids {
+        None => (String::new(), Vec::new()),
+        Some(ids) if ids.is_empty() => (" AND 0".to_string(), Vec::new()),
+        Some(ids) => {
+            let placeholders = (start_idx..start_idx + ids.len())
+                .map(|i| format!("?{}", i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let clause = format!(" AND {}.device_id IN ({})", alias, placeholders);
+            let values = ids.iter().map(|id| Value::Text(id.clone())).collect();
+            (clause, values)
+        }
+    }
+}
 
 /// One raw row used by all three category dedup paths.
 /// Fetched in a single query; each caller uses the fields it needs.
@@ -651,8 +657,14 @@ struct CategoryInterval {
     end:      i64,
 }
 
-fn fetch_category_intervals(conn: &Connection, from: i64, to: i64) -> SqlResult<Vec<CategoryInterval>> {
-    let mut stmt = conn.prepare(
+fn fetch_category_intervals(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    device_ids: Option<&[String]>,
+) -> SqlResult<Vec<CategoryInterval>> {
+    let (filter, extra) = device_filter("s", device_ids, 3);
+    let sql = format!(
         "SELECT COALESCE(ac.category, 'Other'), \
          DATE(s.start_time, 'unixepoch', 'localtime'), \
          CAST(strftime('%H', s.start_time, 'unixepoch', 'localtime') AS INTEGER), \
@@ -661,9 +673,14 @@ fn fetch_category_intervals(conn: &Connection, from: i64, to: i64) -> SqlResult<
          FROM screentime s \
          LEFT JOIN app_categories ac ON s.app = ac.app_id \
          WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
-           AND s.app IS NOT NULL AND s.usage_seconds > 0"
-    )?;
-    let rows = stmt.query_map(params![from, to], |row| {
+           AND s.app IS NOT NULL AND s.usage_seconds > 0{}",
+        filter
+    );
+    let mut values = vec![Value::Integer(from), Value::Integer(to)];
+    values.extend(extra);
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), |row| {
         Ok(CategoryInterval {
             category: row.get(0)?,
             day:      row.get(1)?,
@@ -675,139 +692,244 @@ fn fetch_category_intervals(conn: &Connection, from: i64, to: i64) -> SqlResult<
     rows
 }
 
-pub fn get_category_screentime(conn: &Connection, from: i64, to: i64, device_id: Option<&str>, dedup: bool) -> SqlResult<CategoryScreentimeResult> {
-    if dedup && device_id.is_none() {
-        let raw = fetch_category_intervals(conn, from, to)?;
+pub fn get_category_screentime(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    device_ids: Option<&[String]>,
+    dedup: bool,
+) -> SqlResult<CategoryScreentimeResult> {
+    if dedup {
+        let raw = fetch_category_intervals(conn, from, to, device_ids)?;
         let mut by_cat: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         for iv in raw {
             by_cat.entry(iv.category).or_default().push((iv.start, iv.end));
         }
         let mut categories: Vec<CategoryTotalRow> = by_cat.into_iter()
             .map(|(cat, ivs)| CategoryTotalRow { category: cat, total: merge_intervals(ivs) })
+            .filter(|c| c.total > 0)
             .collect();
         categories.sort_by(|a, b| b.total.cmp(&a.total));
         return Ok(CategoryScreentimeResult { categories });
     }
 
-    let mut stmt = conn.prepare(
+    let (filter, extra) = device_filter("s", device_ids, 3);
+    let sql = format!(
         "SELECT COALESCE(ac.category, 'Other') AS cat, \
          CAST(SUM(s.usage_seconds) AS INTEGER) AS total \
          FROM screentime s \
          LEFT JOIN app_categories ac ON s.app = ac.app_id \
          WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
-           AND s.app IS NOT NULL AND s.usage_seconds > 0 \
-           AND (?3 IS NULL OR s.device_id = ?3) \
-         GROUP BY cat ORDER BY total DESC"
-    )?;
-    let rows: Vec<CategoryTotalRow> = stmt.query_map(params![from, to, device_id], |row| {
+           AND s.app IS NOT NULL AND s.usage_seconds > 0{} \
+         GROUP BY cat ORDER BY total DESC",
+        filter
+    );
+    let mut values = vec![Value::Integer(from), Value::Integer(to)];
+    values.extend(extra);
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<CategoryTotalRow> = stmt.query_map(params_from_iter(values), |row| {
         Ok(CategoryTotalRow { category: row.get(0)?, total: row.get(1)? })
     })?.collect::<SqlResult<Vec<_>>>()?;
     Ok(CategoryScreentimeResult { categories: rows })
 }
 
-pub fn get_category_daily(conn: &Connection, from: i64, to: i64, device_id: Option<&str>, dedup: bool) -> SqlResult<CategoryDailyResult> {
-    if dedup && device_id.is_none() {
-        let raw = fetch_category_intervals(conn, from, to)?;
+pub fn get_category_daily(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    device_ids: Option<&[String]>,
+    dedup: bool,
+) -> SqlResult<CategoryDailyResult> {
+    let mut days: BTreeMap<String, CategoryDayRow> = local_date_range(conn, from, to)?
+        .into_iter()
+        .map(|date| (date.clone(), CategoryDayRow { date, by_category: HashMap::new() }))
+        .collect();
+
+    if dedup {
+        let raw = fetch_category_intervals(conn, from, to, device_ids)?;
         let mut by_day_cat: BTreeMap<String, HashMap<String, Vec<(i64, i64)>>> = BTreeMap::new();
         for iv in raw {
             by_day_cat.entry(iv.day).or_default().entry(iv.category).or_default().push((iv.start, iv.end));
         }
-        let days = by_day_cat.into_iter().map(|(date, cats)| {
-            let by_category = cats.into_iter()
-                .map(|(cat, ivs)| (cat, merge_intervals(ivs)))
-                .collect();
-            CategoryDayRow { date, by_category }
-        }).collect();
-        return Ok(CategoryDailyResult { days });
+        for (date, cats) in by_day_cat {
+            let entry = days.entry(date.clone()).or_insert_with(|| CategoryDayRow {
+                date,
+                by_category: HashMap::new(),
+            });
+            for (cat, ivs) in cats {
+                let total = merge_intervals(ivs);
+                if total > 0 {
+                    *entry.by_category.entry(cat).or_insert(0) += total;
+                }
+            }
+        }
+        return Ok(CategoryDailyResult { days: days.into_values().collect() });
     }
 
-    let mut stmt = conn.prepare(
+    let (filter, extra) = device_filter("s", device_ids, 3);
+    let sql = format!(
         "SELECT DATE(s.start_time, 'unixepoch', 'localtime') AS day, \
          COALESCE(ac.category, 'Other') AS cat, \
          CAST(SUM(s.usage_seconds) AS INTEGER) AS total \
          FROM screentime s \
          LEFT JOIN app_categories ac ON s.app = ac.app_id \
          WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
-           AND s.app IS NOT NULL AND s.usage_seconds > 0 \
-           AND (?3 IS NULL OR s.device_id = ?3) \
-         GROUP BY day, cat ORDER BY day ASC"
-    )?;
-    let raw: Vec<(String, String, i64)> = stmt.query_map(params![from, to, device_id], |row| {
+           AND s.app IS NOT NULL AND s.usage_seconds > 0{} \
+         GROUP BY day, cat ORDER BY day ASC",
+        filter
+    );
+    let mut values = vec![Value::Integer(from), Value::Integer(to)];
+    values.extend(extra);
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw: Vec<(String, String, i64)> = stmt.query_map(params_from_iter(values), |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })?.collect::<SqlResult<Vec<_>>>()?;
 
-    let mut by_date: BTreeMap<String, CategoryDayRow> = BTreeMap::new();
     for (date, cat, total) in raw {
-        let entry = by_date.entry(date.clone()).or_insert_with(|| CategoryDayRow {
-            date,
-            by_category: HashMap::new(),
-        });
-        *entry.by_category.entry(cat).or_insert(0) += total;
+        if let Some(entry) = days.get_mut(&date) {
+            *entry.by_category.entry(cat).or_insert(0) += total;
+        }
     }
-    Ok(CategoryDailyResult { days: by_date.into_values().collect() })
+    Ok(CategoryDailyResult { days: days.into_values().collect() })
 }
 
-pub fn get_category_hourly(conn: &Connection, from: i64, to: i64, device_id: Option<&str>, dedup: bool) -> SqlResult<CategoryHourlyResult> {
-    if dedup && device_id.is_none() {
-        let raw = fetch_category_intervals(conn, from, to)?;
+pub fn get_category_hourly(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    device_ids: Option<&[String]>,
+    dedup: bool,
+) -> SqlResult<CategoryHourlyResult> {
+    let num_days = ((to - from) as f64 / 86400.0).round().max(1.0) as i64;
+
+    let mut hours: Vec<CategoryHourRow> = (0..24)
+        .map(|h| CategoryHourRow { hour: h, by_category: HashMap::new() })
+        .collect();
+
+    if dedup {
+        let raw = fetch_category_intervals(conn, from, to, device_ids)?;
         let mut by_hour_cat: HashMap<i64, HashMap<String, Vec<(i64, i64)>>> = HashMap::new();
         for iv in raw {
             by_hour_cat.entry(iv.hour).or_default().entry(iv.category).or_default().push((iv.start, iv.end));
         }
-        let mut hours: Vec<CategoryHourRow> = (0..24)
-            .map(|h| CategoryHourRow { hour: h, by_category: HashMap::new() })
-            .collect();
         for (hour, cats) in by_hour_cat {
             if let Some(entry) = hours.get_mut(hour as usize) {
                 for (cat, ivs) in cats {
-                    entry.by_category.insert(cat, merge_intervals(ivs));
+                    // merge_intervals over the whole range, then average per day
+                    entry.by_category.insert(cat, merge_intervals(ivs) / num_days);
                 }
             }
         }
-        return Ok(CategoryHourlyResult { hours });
+        return Ok(CategoryHourlyResult { hours, num_days });
     }
 
-    let mut stmt = conn.prepare(
+    let (filter, extra) = device_filter("s", device_ids, 3);
+    let sql = format!(
         "SELECT CAST(strftime('%H', s.start_time, 'unixepoch', 'localtime') AS INTEGER) AS hour, \
          COALESCE(ac.category, 'Other') AS cat, \
          CAST(SUM(s.usage_seconds) AS INTEGER) AS total \
          FROM screentime s \
          LEFT JOIN app_categories ac ON s.app = ac.app_id \
          WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
-           AND s.app IS NOT NULL AND s.usage_seconds > 0 \
-           AND (?3 IS NULL OR s.device_id = ?3) \
-         GROUP BY hour, cat ORDER BY hour ASC"
-    )?;
-    let raw: Vec<(i64, String, i64)> = stmt.query_map(params![from, to, device_id], |row| {
+           AND s.app IS NOT NULL AND s.usage_seconds > 0{} \
+         GROUP BY hour, cat ORDER BY hour ASC",
+        filter
+    );
+    let mut values = vec![Value::Integer(from), Value::Integer(to)];
+    values.extend(extra);
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw: Vec<(i64, String, i64)> = stmt.query_map(params_from_iter(values), |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })?.collect::<SqlResult<Vec<_>>>()?;
 
-    let mut hours: Vec<CategoryHourRow> = (0..24)
-        .map(|h| CategoryHourRow { hour: h, by_category: HashMap::new() })
-        .collect();
     for (hour, cat, total) in raw {
         if let Some(entry) = hours.get_mut(hour as usize) {
-            *entry.by_category.entry(cat).or_insert(0) += total;
+            entry.by_category.insert(cat, total / num_days);
         }
     }
-    Ok(CategoryHourlyResult { hours })
+    Ok(CategoryHourlyResult { hours, num_days })
 }
 
-pub fn get_apps_in_category(conn: &Connection, category: &str, from: i64, to: i64) -> SqlResult<AppsInCategoryResult> {
-    let mut stmt = conn.prepare(
-        "SELECT s.app, COALESCE(an.display_name, s.app) AS display_name, \
-         CAST(SUM(s.usage_seconds) AS INTEGER) AS total \
-         FROM screentime s \
-         LEFT JOIN app_categories ac ON s.app = ac.app_id \
-         LEFT JOIN app_names an ON s.app = an.bundle_id \
-         WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
-           AND s.app IS NOT NULL AND s.usage_seconds > 0 \
-           AND COALESCE(ac.category, 'Other') = ?3 \
-         GROUP BY s.app ORDER BY total DESC LIMIT 30"
-    )?;
-    let apps: Vec<AppInCategoryRow> = stmt.query_map(params![from, to, category], |row| {
-        Ok(AppInCategoryRow { app: row.get(0)?, display_name: row.get(1)?, total: row.get(2)? })
-    })?.collect::<SqlResult<Vec<_>>>()?;
+pub fn get_apps_in_category(
+    conn: &Connection,
+    category: &str,
+    from: i64,
+    to: i64,
+    device_ids: Option<&[String]>,
+    dedup: bool,
+) -> SqlResult<AppsInCategoryResult> {
+    let apps: Vec<AppInCategoryRow> = if dedup {
+        let (filter, extra) = device_filter("s", device_ids, 4);
+        let sql = format!(
+            "SELECT s.app, COALESCE(an.display_name, s.app), \
+             s.start_time, \
+             COALESCE(s.end_time, s.start_time + CAST(s.usage_seconds AS INTEGER)) \
+             FROM screentime s \
+             LEFT JOIN app_categories ac ON s.app = ac.app_id \
+             LEFT JOIN app_names an ON s.app = an.bundle_id \
+             WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
+               AND s.app IS NOT NULL AND s.usage_seconds > 0 \
+               AND COALESCE(ac.category, 'Other') = ?3{}",
+            filter
+        );
+        let mut values = vec![
+            Value::Integer(from),
+            Value::Integer(to),
+            Value::Text(category.to_string()),
+        ];
+        values.extend(extra);
+
+        let mut stmt = conn.prepare(&sql)?;
+        let raw: Vec<(String, String, i64, i64)> = stmt.query_map(params_from_iter(values), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?.collect::<SqlResult<Vec<_>>>()?;
+
+        let mut by_app: HashMap<String, (String, Vec<(i64, i64)>)> = HashMap::new();
+        for (app, display_name, start, end) in raw {
+            let entry = by_app.entry(app).or_insert_with(|| (display_name, Vec::new()));
+            entry.1.push((start, end));
+        }
+        let mut rows: Vec<AppInCategoryRow> = by_app.into_iter()
+            .map(|(app, (display_name, ivs))| AppInCategoryRow {
+                app,
+                display_name,
+                total: merge_intervals(ivs),
+            })
+            .filter(|r| r.total > 0)
+            .collect();
+        rows.sort_by(|a, b| b.total.cmp(&a.total));
+        rows.truncate(30);
+        rows
+    } else {
+        let (filter, extra) = device_filter("s", device_ids, 4);
+        let sql = format!(
+            "SELECT s.app, COALESCE(an.display_name, s.app) AS display_name, \
+             CAST(SUM(s.usage_seconds) AS INTEGER) AS total \
+             FROM screentime s \
+             LEFT JOIN app_categories ac ON s.app = ac.app_id \
+             LEFT JOIN app_names an ON s.app = an.bundle_id \
+             WHERE s.start_time >= ?1 AND s.start_time <= ?2 \
+               AND s.app IS NOT NULL AND s.usage_seconds > 0 \
+               AND COALESCE(ac.category, 'Other') = ?3{} \
+             GROUP BY s.app ORDER BY total DESC LIMIT 30",
+            filter
+        );
+        let mut values = vec![
+            Value::Integer(from),
+            Value::Integer(to),
+            Value::Text(category.to_string()),
+        ];
+        values.extend(extra);
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<AppInCategoryRow> = stmt.query_map(params_from_iter(values), |row| {
+            Ok(AppInCategoryRow { app: row.get(0)?, display_name: row.get(1)?, total: row.get(2)? })
+        })?.collect::<SqlResult<Vec<_>>>()?;
+        rows
+    };
     Ok(AppsInCategoryResult { apps, category: category.to_string() })
 }
 
@@ -912,6 +1034,24 @@ pub fn remove_category(conn: &Connection, name: &str) -> SqlResult<()> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// Contiguous local "YYYY-MM-DD" dates from `from` through `min(to, now)`.
+/// The frontend passes `from` as local midnight, so we start there directly.
+fn local_date_range(conn: &Connection, from: i64, to: i64) -> SqlResult<Vec<String>> {
+    let end_ts = to.min(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64,
+    );
+    let mut days: BTreeMap<String, ()> = BTreeMap::new();
+    let mut cursor = from;
+    while cursor <= end_ts {
+        days.insert(unix_to_date_local(conn, cursor), ());
+        cursor += 86400;
+    }
+    Ok(days.into_keys().collect())
+}
+
 /// Convert a Unix timestamp to a local "YYYY-MM-DD" string using the
 /// already-open database connection (avoids pulling in the `chrono` crate
 /// and, crucially, avoids opening a fresh in-memory DB on every call).
@@ -927,4 +1067,94 @@ fn unix_to_date_local(conn: &Connection, ts: i64) -> String {
         let y = 1970 + days / 365;
         format!("{:04}-01-01", y)
     })
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    fn local_day_start(conn: &Connection, ts: i64) -> i64 {
+        conn.query_row(
+            "SELECT CAST(strftime('%s', DATE(?1, 'unixepoch', 'localtime') || ' 00:00:00', 'utc') AS INTEGER)",
+            params![ts],
+            |row| row.get(0),
+        ).unwrap()
+    }
+
+    #[test]
+    fn category_queries_filter_and_average() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Fixed past date: 2025-01-10 (noon UTC) → local midnight.
+        let from = local_day_start(&conn, 1_736_510_400);
+        let to = from + 2 * 86400;
+        let t = from + 9 * 3600;
+        let t2 = t + 86400;
+
+        set_app_category(&conn, "app.a", "Social").unwrap();
+        set_app_category(&conn, "app.b", "Social").unwrap();
+
+        let insert = |app: &str, start: i64, device: &str| {
+            conn.execute(
+                "INSERT INTO screentime (app, usage_seconds, start_time, end_time, device_id) \
+                 VALUES (?1, 3600, ?2, ?3, ?4)",
+                params![app, start, start + 3600, device],
+            ).unwrap();
+        };
+        insert("app.a", t,  "mac");
+        insert("app.b", t,  "iphone");
+        insert("app.a", t2, "mac");
+        insert("app.b", t2, "iphone");
+
+        let mac = vec!["mac".to_string()];
+        let iphone = vec!["iphone".to_string()];
+        let both = vec!["mac".to_string(), "iphone".to_string()];
+
+        // Device filter (non-dedup): only mac rows.
+        let res = get_category_screentime(&conn, from, to, Some(&mac), false).unwrap();
+        assert_eq!(res.categories.len(), 1);
+        assert_eq!(res.categories[0].total, 7200);
+
+        // Dedup across all devices: overlapping intervals union to 3600/day.
+        let res = get_category_screentime(&conn, from, to, None, true).unwrap();
+        assert_eq!(res.categories[0].total, 7200);
+
+        // Dedup with an explicit subset of device IDs.
+        let res = get_category_screentime(&conn, from, to, Some(&both), true).unwrap();
+        assert_eq!(res.categories[0].total, 7200);
+        let res = get_category_screentime(&conn, from, to, Some(&iphone), true).unwrap();
+        assert_eq!(res.categories[0].total, 7200);
+
+        // Empty device list matches nothing.
+        let res = get_category_screentime(&conn, from, to, Some(&[]), false).unwrap();
+        assert!(res.categories.is_empty());
+
+        // Hourly is averaged per day: total across hours == 3600 (not 7200).
+        let hr = get_category_hourly(&conn, from, to, None, true).unwrap();
+        assert_eq!(hr.num_days, 2);
+        let sum: i64 = hr.hours.iter().flat_map(|h| h.by_category.values()).sum();
+        assert_eq!(sum, 3600);
+        let hr = get_category_hourly(&conn, from, to, Some(&mac), false).unwrap();
+        let sum: i64 = hr.hours.iter().flat_map(|h| h.by_category.values()).sum();
+        assert_eq!(sum, 3600);
+
+        // Daily includes the empty trailing day (3 contiguous days).
+        let daily = get_category_daily(&conn, from, to + 3600, None, false).unwrap();
+        assert_eq!(daily.days.len(), 3);
+        assert!(daily.days[2].by_category.is_empty());
+        let daily = get_category_daily(&conn, from, to + 3600, None, true).unwrap();
+        assert_eq!(daily.days.len(), 3);
+
+        // Apps in category honours device filter + dedup.
+        let apps = get_apps_in_category(&conn, "Social", from, to, Some(&mac), true).unwrap();
+        assert_eq!(apps.apps.len(), 1);
+        assert_eq!(apps.apps[0].app, "app.a");
+        assert_eq!(apps.apps[0].total, 7200);
+
+        let apps = get_apps_in_category(&conn, "Social", from, to, None, true).unwrap();
+        assert_eq!(apps.apps.len(), 2);
+        assert_eq!(apps.apps[0].total, 7200);
+        assert_eq!(apps.apps[1].total, 7200);
+    }
 }

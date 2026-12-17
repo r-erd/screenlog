@@ -53,10 +53,10 @@
     getAppHourly:     (appId, from, to) => inv('get_app_hourly', { appId, from, to }),
 
     // ── Category queries ──────────────────────────────────────────────────────
-    getCategoryScreentime: (from, to, deviceId = null, dedup = false) => inv('get_category_screentime', { from, to, deviceId, dedup }),
-    getCategoryDaily:      (from, to, deviceId = null, dedup = false) => inv('get_category_daily',      { from, to, deviceId, dedup }),
-    getCategoryHourly:     (from, to, deviceId = null, dedup = false) => inv('get_category_hourly',     { from, to, deviceId, dedup }),
-    getAppsInCategory:     (category, from, to)    => inv('get_apps_in_category',    { category, from, to }),
+    getCategoryScreentime: (from, to, deviceIds = null, dedup = false) => inv('get_category_screentime', { from, to, deviceIds, dedup }),
+    getCategoryDaily:      (from, to, deviceIds = null, dedup = false) => inv('get_category_daily',      { from, to, deviceIds, dedup }),
+    getCategoryHourly:     (from, to, deviceIds = null, dedup = false) => inv('get_category_hourly',     { from, to, deviceIds, dedup }),
+    getAppsInCategory:     (category, from, to, deviceIds = null, dedup = false) => inv('get_apps_in_category', { category, from, to, deviceIds, dedup }),
     getAppCategory:        (appId)                 => inv('get_app_category',        { appId }),
     setAppCategory:        (appId, category)       => inv('set_app_category',        { appId, category }),
     getAllAppCategories:    ()                      => inv('get_all_app_categories',  {}),

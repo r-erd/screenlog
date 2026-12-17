@@ -180,8 +180,9 @@ function niceStepMin(maxValueMin) {
 
 function fmtHours(seconds) {
   if (!seconds || seconds < 1) return '0m';
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
+  const totalMin = Math.round(seconds / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
   if (h === 0) return `${m}m`;
   if (m === 0) return `${h}h`;
   return `${h}h ${m}m`;
@@ -334,17 +335,18 @@ function visibleDevices() {
   return state.devices.filter(d => !state.hiddenDevices.has(d.device_id));
 }
 
-// In category mode: returns the device_id to pass to backend queries.
-// When exactly one device is visible → filter to it; otherwise → null (all devices).
+// In category mode: returns the device_ids to pass to backend queries.
+// When every device is visible → null (no filter); otherwise the visible IDs.
 function categoryDeviceFilter() {
   const visible = visibleDevices();
-  return visible.length === 1 ? visible[0].device_id : null;
+  if (visible.length === state.devices.length) return null;
+  return visible.map(d => d.device_id);
 }
 
-// Whether to request dedup'd category totals: only when showing all devices combined
-// (a single-device filter has no overlaps to remove) and the user has dedup enabled.
+// Whether to request dedup'd category totals: only meaningful with 2+ visible
+// devices (a single device has no cross-device overlaps to remove).
 function categoryDedup() {
-  return settings.deduplicateDeviceTime && categoryDeviceFilter() === null;
+  return settings.deduplicateDeviceTime && visibleDevices().length > 1;
 }
 
 // Build typed datasets array from state.devices for Chart.js, skipping hidden devices.
@@ -2335,7 +2337,7 @@ async function fetchAndRenderCategoryDrilldown() {
   try {
     if (ddCategoryView === 'byapp') {
       // ── Top apps in this category ────────────────────────────────────────────
-      const { apps } = await window.api.getAppsInCategory(ddCategoryName, ddFromTs, ddToTs);
+      const { apps } = await window.api.getAppsInCategory(ddCategoryName, ddFromTs, ddToTs, categoryDeviceFilter(), categoryDedup());
       loadEl.style.display = 'none';
       if (!apps || apps.length === 0) { nodataEl.style.display = ''; return; }
 
@@ -2373,7 +2375,7 @@ async function fetchAndRenderCategoryDrilldown() {
       const isLine = settings.chartStyleDrilldown === 'line';
 
       if (ddGrouping === 'hour') {
-        const { hours } = await window.api.getCategoryHourly(ddFromTs, ddToTs, categoryDeviceFilter());
+        const { hours } = await window.api.getCategoryHourly(ddFromTs, ddToTs, categoryDeviceFilter(), categoryDedup());
         loadEl.style.display = 'none';
         const values = (hours || []).map(h => Math.round((h.by_category?.[ddCategoryName] || 0) / 60));
         if (values.every(v => v === 0)) { nodataEl.style.display = ''; return; }
@@ -2402,7 +2404,7 @@ async function fetchAndRenderCategoryDrilldown() {
         });
 
       } else {
-        const { days } = await window.api.getCategoryDaily(ddFromTs, ddToTs, categoryDeviceFilter());
+        const { days } = await window.api.getCategoryDaily(ddFromTs, ddToTs, categoryDeviceFilter(), categoryDedup());
         loadEl.style.display = 'none';
         if (!days || !days.length) { nodataEl.style.display = ''; return; }
 
@@ -2520,15 +2522,16 @@ async function exportCsv() {
 async function checkGoalNotifications() {
   if (!settings.notificationsEnabled || !settings.dailyTargetHours) return;
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateStr();
   let ns = {};
   try { ns = JSON.parse(localStorage.getItem('notifState') || '{}'); } catch {}
   if (ns.date !== today) ns = { date: today, halfFired: false, fullFired: false };
   if (ns.halfFired && ns.fullFired) return;
 
   const targetSec = settings.dailyTargetHours * 3600;
-  const todayStart = Math.floor(new Date(today + 'T00:00:00').getTime() / 1000);
-  const todayEnd   = todayStart + 86399;
+  const [ty, tm, td] = today.split('-').map(Number);
+  const todayStart = Math.floor(new Date(ty, tm - 1, td, 0, 0, 0).getTime() / 1000);
+  const todayEnd   = Math.floor(new Date(ty, tm - 1, td, 23, 59, 59).getTime() / 1000);
 
   try {
     const { days } = await window.api.getDaily(todayStart, todayEnd);

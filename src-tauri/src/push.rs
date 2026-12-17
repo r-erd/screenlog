@@ -63,11 +63,15 @@ async fn make_client(cfg: &PushConfig) -> Result<tokio_postgres::Client, String>
         return Err("Incomplete connection settings".into());
     }
     let port = if cfg.port == 0 { 5432 } else { cfg.port };
-    let conn_str = format!(
-        "host={} port={} dbname={} user={} password={} connect_timeout=10",
-        cfg.host, port, cfg.database, cfg.user, cfg.password
-    );
-    let (client, connection) = tokio_postgres::connect(&conn_str, NoTls)
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host(cfg.host.as_str())
+        .port(port)
+        .dbname(cfg.database.as_str())
+        .user(cfg.user.as_str())
+        .password(cfg.password.as_str())
+        .connect_timeout(std::time::Duration::from_secs(10));
+    let (client, connection) = pg_cfg.connect(NoTls)
         .await
         .map_err(|e| e.to_string())?;
     // Drive the connection in the background; errors are silently dropped
